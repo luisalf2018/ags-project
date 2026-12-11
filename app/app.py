@@ -2003,12 +2003,48 @@ def detect_handwritten_pairs(image: Image.Image) -> bool:
         return False
 
 
+PAIR_LAYOUT_CALLS = 3  # the layout answer varies from call to call; the median of several is steadier than one
+
+
 def find_pair_columns(image: Image.Image) -> list[dict] | None:
     """Every column of entries as a four-cornered area (the page is photographed at a slant, so a column leans):
     {"label", "top": (y, left, right), "bottom": (y, left, right)}, all fractions of the image; None when the
-    answer is not plausible (the caller then falls back to the printed-sheet reader)."""
+    answer is not plausible (the caller then falls back to the printed-sheet reader). Asked several times in
+    parallel; the answers that agree on the number of columns are combined by taking the median of every
+    position."""
     small = image.copy()
     small.thumbnail((1800, 1800))
+    layouts = []
+    with ThreadPoolExecutor(max_workers=PAIR_LAYOUT_CALLS) as executor:
+        for future in [executor.submit(_pair_layout_once, small) for _ in range(PAIR_LAYOUT_CALLS)]:
+            try:
+                layout = future.result()
+            except Exception:
+                layout = None
+            if layout:
+                layouts.append(layout)
+    if not layouts:
+        return None
+    counts = [len(layout) for layout in layouts]
+    common = max(set(counts), key=lambda n: (counts.count(n), n))
+    agreeing = [layout for layout in layouts if len(layout) == common]
+    merged = []
+    for position in range(common):
+        group = [layout[position] for layout in agreeing]
+
+        def median(values):
+            values = sorted(values)
+            return values[len(values) // 2] if len(values) % 2 else (values[len(values) // 2 - 1] + values[len(values) // 2]) / 2
+
+        merged.append({
+            "label": next((c["label"] for c in group if c["label"]), ""),
+            "top": tuple(median([c["top"][i] for c in group]) for i in range(3)),
+            "bottom": tuple(median([c["bottom"][i] for c in group]) for i in range(3)),
+        })
+    return merged
+
+
+def _pair_layout_once(small: Image.Image) -> list[dict] | None:
     data = _json_vision_call(CHEAP_MODEL, PAIR_LAYOUT_PROMPT, small, "medium", 6000)
     columns = []
     try:
@@ -2035,23 +2071,37 @@ def find_pair_columns(image: Image.Image) -> list[dict] | None:
     return sorted(columns, key=lambda c: c["top"][1])
 
 
-def cut_pair_strips(image: Image.Image, columns: list[dict], margin: float = 0.035, pad_y: float = 0.025) -> list[dict]:
+def cut_pair_strips(image: Image.Image, columns: list[dict], margin: float = 0.04, pad_y: float = 0.05, widen: dict | None = None) -> list[dict]:
     """Each column straightened into an upright rectangle (a perspective warp of its leaning area), so a
-    quantity at the bottom of a slanted page is not cut off and the neighbouring column does not creep in."""
+    quantity at the bottom of a slanted page is not cut off and the neighbouring column does not creep in.
+
+    The layout answer is only approximate and its right edges tend to come out too tight, which cuts the
+    QUANTITY off (the reader then "sees" the pen line beside it and reads a 1). So a strip is never narrower
+    than the room up to the next column's item numbers: the right edge is pushed out to just before where the
+    next column starts."""
     width, height = image.size
     strips = []
-    for column in columns:
-        (y_t, l_t, r_t), (y_b, l_b, r_b) = column["top"], column["bottom"]
+
+    def edge_at(column: dict, side: int, y: float) -> float:  # side 1 = left edge, 2 = right edge
+        (y_t, *top_x), (y_b, *bottom_x) = column["top"], column["bottom"]
         span = max(y_b - y_t, 1e-6)
+        return top_x[side - 1] + (bottom_x[side - 1] - top_x[side - 1]) * (y - y_t) / span
+
+    for index, column in enumerate(columns):
+        y_t, y_b = column["top"][0], column["bottom"][0]
         y0, y1 = max(-0.02, y_t - pad_y), min(1.02, y_b + pad_y)
+        following = columns[index + 1] if index + 1 < len(columns) else None
+        extra_left, extra_right = (widen or {}).get(index, (0.0, 0.0))
 
-        def edge(left_t, left_b, y):  # the leaning edge, extended past the first and last entry
-            return left_t + (left_b - left_t) * (y - y_t) / span
+        def right_at(y: float) -> float:
+            own = edge_at(column, 2, y)
+            room = own + 0.07 if following is None else min(own + 0.09, edge_at(following, 1, y) - 0.006)
+            return max(own + 0.015, room) + extra_right
 
-        corners = [
-            (edge(l_t, l_b, y0) - margin, y0), (edge(r_t, r_b, y0) + margin, y0),
-            (edge(r_t, r_b, y1) + margin, y1), (edge(l_t, l_b, y1) - margin, y1),
-        ]
+        def left_at(y: float) -> float:
+            return edge_at(column, 1, y) - margin - extra_left
+
+        corners = [(left_at(y0), y0), (right_at(y0), y0), (right_at(y1), y1), (left_at(y1), y1)]
         source = np.float32([[x * width, y * height] for x, y in corners])
         out_w = max(8, int(round((np.linalg.norm(source[1] - source[0]) + np.linalg.norm(source[2] - source[3])) / 2)))
         out_h = max(8, int(round((np.linalg.norm(source[3] - source[0]) + np.linalg.norm(source[2] - source[1])) / 2)))
@@ -2196,16 +2246,39 @@ def extract_from_handwritten_pairs(file_name: str, image: Image.Image, orientati
 
     readers = (("a", CHEAP_MODEL, "medium"), ("b", CHEAP_MODEL, "medium"), ("p", PREMIUM_MODEL, "high"))
     results: dict[tuple[int, str], list[dict] | None] = {}
-    with ThreadPoolExecutor(max_workers=min(8, len(strips) * len(readers))) as executor:
-        futures = {
-            executor.submit(_json_vision_call, model, PAIR_READ_PROMPT, strip["image"], effort, 16000): (k, name)
-            for k, strip in enumerate(strips) for name, model, effort in readers
-        }
-        for future, key in futures.items():
-            try:
-                results[key] = _pair_entries(future.result())
-            except Exception:
-                results[key] = None  # that reading failed; the others still vote
+    extra_calls = {"cheap": 0, "premium": 0}
+
+    def read_strips(which: list[int]) -> None:
+        with ThreadPoolExecutor(max_workers=min(8, len(which) * len(readers))) as executor:
+            futures = {
+                executor.submit(_json_vision_call, model, PAIR_READ_PROMPT, strips[k]["image"], effort, 16000): (k, name)
+                for k in which for name, model, effort in readers
+            }
+            for future, key in futures.items():
+                try:
+                    results[key] = _pair_entries(future.result())
+                except Exception:
+                    results[key] = None  # that reading failed; the others still vote
+
+    read_strips(list(range(len(strips))))
+
+    # Is the cut too tight? Entries whose box runs right up to the edge of the strip mean the quantity (or the
+    # start of the code) was cut off - the reader then takes the pen line beside it for a "1". Such a strip is
+    # widened on that side, cut again and read again (once).
+    widen: dict[int, tuple[float, float]] = {}
+    for k in range(len(strips)):
+        boxes = [e["bbox"] for name in ("a", "b") for e in (results.get((k, name)) or [])]
+        if len(boxes) >= 4:
+            at_right = sum(1 for b in boxes if b[2] >= 0.96) / len(boxes)
+            at_left = sum(1 for b in boxes if b[0] <= 0.03) / len(boxes)
+            if at_right >= 0.35 or at_left >= 0.35:
+                widen[k] = (0.04 if at_left >= 0.35 else 0.0, 0.05 if at_right >= 0.35 else 0.0)
+    if widen:
+        recut = cut_pair_strips(image, columns, widen=widen)
+        for k in widen:
+            strips[k] = recut[k]
+        read_strips(list(widen))
+        extra_calls = {"cheap": 2 * len(widen), "premium": len(widen)}
     if all(entries is None for entries in results.values()):
         return None
 
@@ -2249,7 +2322,8 @@ def extract_from_handwritten_pairs(file_name: str, image: Image.Image, orientati
 
             strip_image = strip["image"]
             y_top, y_bottom = strip["y_span"]
-            preview = crop_region(strip_image, row["bbox"], pad_frac=0.3, pad_abs=0.006)
+            # the whole width of the strip, so the quantity beside the code is always in the picture
+            preview = crop_region(strip_image, [0.0, row["bbox"][1], 1.0, row["bbox"][3]], pad_frac=0.3, pad_abs=0.006)
             page_y = (y_top + row["bbox"][1] * (y_bottom - y_top), y_top + row["bbox"][3] * (y_bottom - y_top))
             context = crop_context_region(image, page_y, min_pad_frac=0.04)
             if preview is not None or context is not None:
@@ -2270,8 +2344,8 @@ def extract_from_handwritten_pairs(file_name: str, image: Image.Image, orientati
         "flagged_for_review": sum(1 for i in items if i["needs_review"]),
         "no_escalation_needed": sum(1 for i in items if not i["needs_review"]),
         "resolved_by_premium": 0,
-        "cheap_model_calls": orientation_info.get("rotation_checks", 1) + 2 + 2 * len(strips),
-        "premium_model_calls": len(strips),
+        "cheap_model_calls": orientation_info.get("rotation_checks", 1) + 1 + PAIR_LAYOUT_CALLS + 2 * len(strips) + extra_calls["cheap"],
+        "premium_model_calls": len(strips) + extra_calls["premium"],
         "disagreements_to_premium": disagreements,
         "disagreements_resolved": resolved,
         "disagreements_unresolved": disagreements - resolved,
