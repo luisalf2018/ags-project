@@ -576,6 +576,18 @@ _REASON_PATTERNS_ES = [
      lambda m: "el número leído como código de artículo es el número de fila de la hoja de cálculo: verifique el número de artículo"),
     (r"^the visible start of the description doesn't match this item code in the catalog - please verify$",
      lambda m: "el inicio visible de la descripción no coincide con este código en el catálogo: verifique"),
+    (r"^only (\d+) of (\d+) readings found this entry - please check the photo$",
+     lambda m: f"solo {m.group(1)} de {m.group(2)} lecturas encontraron esta entrada: verifique la foto"),
+    (r"^the readings disagree on the item number \((.*)\) - please check the photo$",
+     lambda m: f"las lecturas no coinciden en el número de artículo ({m.group(1)}): verifique la foto"),
+    (r"^the readings disagree on the Qty \((.*)\) - please check the photo$",
+     lambda m: f"las lecturas no coinciden en la cantidad ({m.group(1)}): verifique la foto"),
+    (r"^the reader was not sure of every digit - please check the photo$",
+     lambda m: "el lector no estaba seguro de todos los dígitos: verifique la foto"),
+    (r"^written over or crossed out - please check the photo$",
+     lambda m: "escrito encima o tachado: verifique la foto"),
+    (r"^no quantity was read for this entry - please check the photo$",
+     lambda m: "no se leyó ninguna cantidad en esta entrada: verifique la foto"),
     (r"^this row is cut off by the edge of the screenshot - please verify its quantity and item number$",
      lambda m: "esta fila está cortada por el borde de la captura: verifique su cantidad y su número de artículo"),
     (r"^a red number next to this row wasn't matched to a row that was read - please check against the screenshot that no item was missed$",
@@ -1898,6 +1910,375 @@ def extract_from_spreadsheet_screenshot(
     return items, debug_info, review_crops
 
 
+# --- handwritten item/quantity pair lists ---
+# Some orders are not a printed sheet with marks beside it but a list written entirely by hand on notepad
+# paper: an item number with its quantity right beside it, in several side-by-side columns (with or without
+# pen lines between them). The printed-sheet reader pairs readings by their vertical position, which merges
+# entries of DIFFERENT columns that sit on the same line, so these lists get their own reader: find the
+# columns, cut each one out as its own strip, read every strip three times (two cheap readings and one
+# premium reading) and let the three vote. There is no printed description to check a code against, so any
+# disagreement is put in front of a person instead.
+
+PAIR_STYLE_PROMPT = """Classify this photo of an order sheet. Answer with one of:
+- "handwritten_pairs": the order is written entirely BY HAND as a list of pairs - an item number written by hand
+  with a handwritten quantity right beside it - usually on lined notepad paper, often in several side-by-side
+  columns. There is no printed table of products.
+- "printed_table": a PRINTED sheet or form with a table of printed rows (printed brand/pack/size/item
+  number/description columns); any handwriting on it is only marks or quantities written beside printed rows.
+- "other": anything else.
+Respond ONLY with JSON: {"style": "handwritten_pairs"} or {"style": "printed_table"} or {"style": "other"}"""
+
+PAIR_LAYOUT_PROMPT = """This is a photo of a handwritten order list on ruled notepad paper. The list is written as several side-by-side
+COLUMNS of ENTRIES; each entry is an ITEM NUMBER (4-6 digits, sometimes starting with 0 or a letter such as S)
+followed immediately, to its right, by a QUANTITY (1-2 digits). Pen lines may or may not separate the columns, and
+a quantity is often squeezed right up against the next column's item number.
+
+The page is usually photographed at a slant, so a column is NOT a perfect vertical stripe: its left and right edges
+drift sideways as you go down the page. Describe every column of entries, left to right:
+- label: the handwritten heading above that column if there is one, else ""
+- top: where that column's FIRST (topmost) entry is: {"y": vertical position of the middle of that entry,
+  "x": [left edge of its item number, right edge of its quantity]}
+- bottom: the same for that column's LAST (bottommost) entry
+All positions are fractions 0.0-1.0 of the image width (x) and height (y) as given. Ignore headings, dates, the
+notepad's printed margin line and anything that is not an entry.
+
+Respond ONLY with JSON: {"columns": [{"label": "", "top": {"y": 0.0, "x": [0.0, 0.0]}, "bottom": {"y": 0.0, "x": [0.0, 0.0]}}]}"""
+
+PAIR_READ_PROMPT = """This image is ONE column of a handwritten order list on ruled paper, cropped from a photo. Every entry is an ITEM
+NUMBER written on the left followed, immediately to its right, by a QUANTITY. The crop may also show a sliver of a
+neighbouring column at its left or right edge - ignore any digits that are cut off by the edge of the crop, never
+attach a neighbouring column's quantity to an item number, and ignore headings, dates and margin lines. Entries
+run top to bottom, one per ruled line.
+
+For EVERY entry in the column, from the top one to the bottom one (do not skip or merge any, do not invent any),
+return:
+- item_no: the digits of the item number exactly as written (it may start with 0, or with a letter such as S - keep
+  it). Count the digits carefully; a number is usually 5 or 6 digits long (a few are 4).
+- qty: the quantity written to the right of that item number, as plain digits (1 or 2 digits).
+- confidence: "high" only if every digit is clear, otherwise "low" (smudged, written over, easy to confuse such as
+  1/7, 4/9, 6/0, 5/6, 3/8, 2/7).
+- altered: true if something is written over, scribbled over or crossed out; still give your best reading.
+- row_bbox: [x_min, y_min, x_max, y_max] of this entry (item number and quantity together) as fractions 0.0-1.0 of
+  this crop's width/height. It must tightly contain just that one entry.
+
+Respond ONLY with JSON: {"entries": [{"item_no": "", "qty": "", "confidence": "high", "altered": false, "row_bbox": [0.0, 0.0, 1.0, 0.0]}]}"""
+
+PAIR_STRIP_MIN_WIDTH = 700  # px; narrow strips are enlarged so the model sees each digit in detail
+
+
+def _json_vision_call(model: str, system: str, image: Image.Image, effort: str, max_tokens: int, detail: str = "high") -> dict:
+    """One vision call that must return a JSON object. A dense page can burn the whole token budget on
+    reasoning and return nothing (finish_reason 'length'); that is retried with double the budget."""
+    for _attempt in range(3):
+        response = client.chat.completions.create(
+            model=model,
+            reasoning_effort=effort,
+            max_completion_tokens=max_tokens,
+            response_format={"type": "json_object"},
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": encode_pil_image(image), "detail": detail}},
+                ]},
+            ],
+        )
+        choice = response.choices[0]
+        if choice.message.content:
+            return json.loads(choice.message.content)
+        if choice.finish_reason != "length":
+            break
+        max_tokens *= 2
+    raise RuntimeError("the reading model returned an empty response")
+
+
+def detect_handwritten_pairs(image: Image.Image) -> bool:
+    """One classification call per photo that is not a red-quantity screenshot. Any failure means 'no' - the
+    photo then simply goes down the printed-sheet reader as it always did."""
+    try:
+        small = image.copy()
+        small.thumbnail((1280, 1280))
+        data = _json_vision_call(CHEAP_MODEL, PAIR_STYLE_PROMPT, small, "low", 1000)
+        return data.get("style") == "handwritten_pairs"
+    except Exception:
+        return False
+
+
+def find_pair_columns(image: Image.Image) -> list[dict] | None:
+    """Every column of entries as a four-cornered area (the page is photographed at a slant, so a column leans):
+    {"label", "top": (y, left, right), "bottom": (y, left, right)}, all fractions of the image; None when the
+    answer is not plausible (the caller then falls back to the printed-sheet reader)."""
+    small = image.copy()
+    small.thumbnail((1800, 1800))
+    data = _json_vision_call(CHEAP_MODEL, PAIR_LAYOUT_PROMPT, small, "medium", 6000)
+    columns = []
+    try:
+        for column in data["columns"]:
+            ends = []
+            for end in (column["top"], column["bottom"]):
+                left, right = (float(v) for v in end["x"])
+                ends.append((float(end["y"]), min(left, right), max(left, right)))
+            (y_top, l_top, r_top), (y_bottom, l_bottom, r_bottom) = ends
+            if y_bottom < y_top:
+                continue
+            if y_bottom - y_top < 0.02:  # a one-entry column: give it a little height to cut
+                y_top, y_bottom = y_top - 0.02, y_bottom + 0.02
+            if all(0.0 <= v <= 1.0 for v in (y_top, y_bottom, l_top, r_top, l_bottom, r_bottom)) \
+                    and 0.04 <= r_top - l_top <= 0.7 and 0.04 <= r_bottom - l_bottom <= 0.7:
+                columns.append({
+                    "label": str(column.get("label") or "").strip(),
+                    "top": (y_top, l_top, r_top), "bottom": (y_bottom, l_bottom, r_bottom),
+                })
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not 1 <= len(columns) <= 8:
+        return None
+    return sorted(columns, key=lambda c: c["top"][1])
+
+
+def cut_pair_strips(image: Image.Image, columns: list[dict], margin: float = 0.035, pad_y: float = 0.025) -> list[dict]:
+    """Each column straightened into an upright rectangle (a perspective warp of its leaning area), so a
+    quantity at the bottom of a slanted page is not cut off and the neighbouring column does not creep in."""
+    width, height = image.size
+    strips = []
+    for column in columns:
+        (y_t, l_t, r_t), (y_b, l_b, r_b) = column["top"], column["bottom"]
+        span = max(y_b - y_t, 1e-6)
+        y0, y1 = max(-0.02, y_t - pad_y), min(1.02, y_b + pad_y)
+
+        def edge(left_t, left_b, y):  # the leaning edge, extended past the first and last entry
+            return left_t + (left_b - left_t) * (y - y_t) / span
+
+        corners = [
+            (edge(l_t, l_b, y0) - margin, y0), (edge(r_t, r_b, y0) + margin, y0),
+            (edge(r_t, r_b, y1) + margin, y1), (edge(l_t, l_b, y1) - margin, y1),
+        ]
+        source = np.float32([[x * width, y * height] for x, y in corners])
+        out_w = max(8, int(round((np.linalg.norm(source[1] - source[0]) + np.linalg.norm(source[2] - source[3])) / 2)))
+        out_h = max(8, int(round((np.linalg.norm(source[3] - source[0]) + np.linalg.norm(source[2] - source[1])) / 2)))
+        scale = min(3.0, max(1.0, PAIR_STRIP_MIN_WIDTH / out_w))
+        out_w, out_h = int(out_w * scale), int(out_h * scale)
+        matrix = cv2.getPerspectiveTransform(source, np.float32([[0, 0], [out_w, 0], [out_w, out_h], [0, out_h]]))
+        warped = cv2.warpPerspective(
+            np.asarray(image.convert("RGB")), matrix, (out_w, out_h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE,
+        )
+        strips.append({"label": column["label"], "image": Image.fromarray(warped), "y_span": (y0, y1)})
+    return strips
+
+
+def _pair_entries(data: dict) -> list[dict]:
+    entries = []
+    for raw in data.get("entries", []) if isinstance(data, dict) else []:
+        item_no = re.sub(r"[^0-9A-Za-z]", "", str(raw.get("item_no", ""))).upper()
+        qty = re.sub(r"\D", "", str(raw.get("qty", "")))
+        bbox = raw.get("row_bbox")
+        try:
+            x0, y0, x1, y1 = (float(v) for v in bbox)
+        except (TypeError, ValueError):
+            continue
+        if not item_no and not qty:
+            continue
+        entries.append({
+            "item": item_no, "qty": qty, "y": (y0 + y1) / 2, "bbox": [x0, min(y0, y1), x1, max(y0, y1)],
+            "low": str(raw.get("confidence", "high")).lower() != "high", "altered": bool(raw.get("altered", False)),
+        })
+    return sorted(entries, key=lambda e: e["y"])
+
+
+def _align_pair_readings(base: list[dict], other: list[dict], tolerance: float) -> list[tuple[int | None, int | None]]:
+    """Global alignment of two readings of the same column: pairs of (index in base, index in other); None on
+    one side means that reading has no counterpart for the entry."""
+    import difflib
+
+    def similarity(a: dict, b: dict) -> float:
+        text = difflib.SequenceMatcher(None, a["item"], b["item"]).ratio()
+        return 0.8 * text + 0.2 * (a["qty"] == b["qty"]) - 0.5 * min(1.0, abs(a["y"] - b["y"]) / (4 * tolerance))
+
+    gap = -0.35
+    rows, cols = len(base), len(other)
+    score = [[0.0] * (cols + 1) for _ in range(rows + 1)]
+    for i in range(1, rows + 1):
+        score[i][0] = i * gap
+    for j in range(1, cols + 1):
+        score[0][j] = j * gap
+    for i in range(1, rows + 1):
+        for j in range(1, cols + 1):
+            score[i][j] = max(
+                score[i - 1][j - 1] + similarity(base[i - 1], other[j - 1]),
+                score[i - 1][j] + gap,
+                score[i][j - 1] + gap,
+            )
+    pairs, i, j = [], rows, cols
+    while i > 0 or j > 0:
+        if i > 0 and j > 0 and abs(score[i][j] - (score[i - 1][j - 1] + similarity(base[i - 1], other[j - 1]))) < 1e-9:
+            pairs.append((i - 1, j - 1)); i -= 1; j -= 1
+        elif i > 0 and abs(score[i][j] - (score[i - 1][j] + gap)) < 1e-9:
+            pairs.append((i - 1, None)); i -= 1
+        else:
+            pairs.append((None, j - 1)); j -= 1
+    pairs.reverse()
+    # a pairing that is really two unrelated entries is not a pairing
+    result = []
+    for base_index, other_index in pairs:
+        if base_index is not None and other_index is not None and similarity(base[base_index], other[other_index]) < 0.0:
+            result += [(base_index, None), (None, other_index)]
+        else:
+            result.append((base_index, other_index))
+    return result
+
+
+def vote_pair_entries(readings: dict[str, list[dict]]) -> list[dict]:
+    """Lines up the readings of one column (a, b, p: two cheap, one premium) by vertical position and decides
+    each entry. The majority value is kept, but ANY dissent - or an entry not seen by every reading - is a
+    reason for a person to look, because the readings of one model share their mistakes: two cheap readings can
+    agree on a wrong digit that the premium reading does not make."""
+    sources = [name for name, entries in readings.items() if entries is not None]
+    reference = max((readings[name] for name in sources), key=len, default=[])
+    gaps = sorted(b["y"] - a["y"] for a, b in zip(reference, reference[1:]) if b["y"] > a["y"])
+    pitch = gaps[len(gaps) // 2] if gaps else 0.05
+    tolerance = max(0.012, 0.5 * pitch)
+
+    # The readings are lined up with the premium one (or, without it, the longest) entry by entry. The models'
+    # own vertical estimates drift apart near the bottom of a tall column, so position alone is not trusted:
+    # the alignment is a sequence alignment that prefers pairing entries that look alike (same digits) and
+    # lets a reading skip an entry it missed.
+    base_name = "p" if "p" in sources else max(sources, key=lambda n: len(readings[n]), default=None)
+    clusters: list[dict] = []
+    if base_name is not None:
+        base = readings[base_name]
+        clusters = [{"y": e["y"], "by": {base_name: e}} for e in base]
+        for name in sources:
+            if name == base_name:
+                continue
+            for base_index, other_index in _align_pair_readings(base, readings[name], tolerance):
+                if base_index is None:
+                    clusters.append({"y": readings[name][other_index]["y"], "by": {name: readings[name][other_index]}})
+                elif other_index is not None:
+                    clusters[base_index]["by"][name] = readings[name][other_index]
+        clusters.sort(key=lambda c: c["y"])
+
+    def decide(values: list[str], order: list[str]) -> str:
+        counts = {v: values.count(v) for v in values}
+        best = max(counts.values())
+        winners = list(dict.fromkeys(v for v in values if counts[v] == best))
+        return winners[0] if len(winners) == 1 else values[order.index("p")] if "p" in order else values[0]
+
+    rows = []
+    for cluster in sorted(clusters, key=lambda c: c["y"]):
+        by = cluster["by"]
+        order = [n for n in ("a", "b", "p") if n in by]
+        items = [by[n]["item"] for n in order]
+        qtys = [by[n]["qty"] for n in order]
+        reasons = []
+        if len(order) < len(sources):
+            reasons.append(f"only {len(order)} of {len(sources)} readings found this entry - please check the photo")
+        if len(set(items)) > 1:
+            reasons.append(f"the readings disagree on the item number ({' / '.join(i or '?' for i in items)}) - please check the photo")
+        if len(set(qtys)) > 1:
+            reasons.append(f"the readings disagree on the Qty ({' / '.join(q or '?' for q in qtys)}) - please check the photo")
+        # one unsure reading is common and, when all the readings agree, harmless noise; two or more is not
+        if sum(by[n]["low"] for n in order) >= 2:
+            reasons.append("the reader was not sure of every digit - please check the photo")
+        if sum(by[n]["altered"] for n in order) >= 2:
+            reasons.append("written over or crossed out - please check the photo")
+        boxes = [by[n]["bbox"] for n in order]
+        rows.append({
+            "item": decide(items, order), "qty": decide(qtys, order), "reasons": reasons, "readings": by,
+            "bbox": [sum(b[i] for b in boxes) / len(boxes) for i in range(4)],
+        })
+    return rows
+
+
+def extract_from_handwritten_pairs(file_name: str, image: Image.Image, orientation_info: dict, item_catalog: dict | None = None) -> tuple[list[dict], dict, dict] | None:
+    columns = find_pair_columns(image)
+    if columns is None:
+        return None
+    strips = cut_pair_strips(image, columns)
+
+    readers = (("a", CHEAP_MODEL, "medium"), ("b", CHEAP_MODEL, "medium"), ("p", PREMIUM_MODEL, "high"))
+    results: dict[tuple[int, str], list[dict] | None] = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(strips) * len(readers))) as executor:
+        futures = {
+            executor.submit(_json_vision_call, model, PAIR_READ_PROMPT, strip["image"], effort, 16000): (k, name)
+            for k, strip in enumerate(strips) for name, model, effort in readers
+        }
+        for future, key in futures.items():
+            try:
+                results[key] = _pair_entries(future.result())
+            except Exception:
+                results[key] = None  # that reading failed; the others still vote
+    if all(entries is None for entries in results.values()):
+        return None
+
+    items, review_crops = [], {}
+    disagreements = resolved = 0
+    page_w, page_h = image.size
+    for k, strip in enumerate(strips):
+        readings = {name: results[(k, name)] for name, _model, _effort in readers if results[(k, name)] is not None}
+        label = strip["label"] or f"column {k + 1}"
+        for row in vote_pair_entries(readings):
+            qty_reasons = list(row["reasons"])
+            if not row["item"]:
+                qty_reasons.append("item code could not be read - please enter it from the sheet")
+            if not row["qty"]:
+                qty_reasons.append("no quantity was read for this entry - please check the photo")
+            if is_suspiciously_high(row["qty"]):
+                qty_reasons.append(f"Qty is {HIGH_QTY_THRESHOLD} or higher - please verify")
+            if reads_as_seven(row["qty"]):
+                qty_reasons.append("Qty read as 7 - easily confused with 1, please verify")
+
+            cheap = [row["readings"][n] for n in ("a", "b") if n in row["readings"]]
+            if len(cheap) < 2 or (cheap[0]["item"], cheap[0]["qty"]) != (cheap[1]["item"], cheap[1]["qty"]):
+                disagreements += 1
+                premium = row["readings"].get("p")
+                if premium and any((c["item"], c["qty"]) == (premium["item"], premium["qty"]) for c in cheap):
+                    resolved += 1
+
+            idx = len(items)
+            review_id = f"{file_name}::{idx}"
+            # nothing printed on these sheets to check a code against, so a code is never flagged for being
+            # absent from the catalogs (many of these lists use another company's numbers); when it IS there
+            # its description is simply filled in
+            known = (item_catalog or {}).get("by_code", {}).get(normalize_catalog_text(row["item"]))
+            item = {
+                "item_no": row["item"], "description": known["description"] if known else "", "handwritten_number": row["qty"],
+                "brand": (known or {}).get("brand", "") or "", "old_item": "", "confidence": "low" if qty_reasons else "high",
+                "source_image": f"{file_name} - {label}", "needs_review": bool(qty_reasons),
+                "review_reason": "; ".join(qty_reasons), "review_id": review_id,
+            }
+            items.append(item)
+
+            strip_image = strip["image"]
+            y_top, y_bottom = strip["y_span"]
+            preview = crop_region(strip_image, row["bbox"], pad_frac=0.3, pad_abs=0.006)
+            page_y = (y_top + row["bbox"][1] * (y_bottom - y_top), y_top + row["bbox"][3] * (y_bottom - y_top))
+            context = crop_context_region(image, page_y, min_pad_frac=0.04)
+            if preview is not None or context is not None:
+                review_crops[review_id] = {
+                    "small": preview if preview is not None else context,
+                    "full": context if context is not None else preview,
+                }
+
+    if not items:
+        return None
+    debug_info = {
+        "file": file_name,
+        "layout": "handwritten pairs",
+        "deskew": orientation_info.get("deskew", ""),
+        "rotation_applied_degrees": orientation_info.get("rotation_applied_degrees", 0),
+        "columns_found": len(strips),
+        "items_returned": len(items),
+        "flagged_for_review": sum(1 for i in items if i["needs_review"]),
+        "no_escalation_needed": sum(1 for i in items if not i["needs_review"]),
+        "resolved_by_premium": 0,
+        "cheap_model_calls": orientation_info.get("rotation_checks", 1) + 2 + 2 * len(strips),
+        "premium_model_calls": len(strips),
+        "disagreements_to_premium": disagreements,
+        "disagreements_resolved": resolved,
+        "disagreements_unresolved": disagreements - resolved,
+    }
+    return items, debug_info, review_crops
+
+
 def extract_from_image(
     file_name: str,
     file_bytes: bytes,
@@ -1915,6 +2296,14 @@ def extract_from_image(
     if detect_spreadsheet_screenshot(image):
         return extract_from_spreadsheet_screenshot(file_name, image, item_catalog)
     image, orientation_info = fix_orientation(image)
+    if detect_handwritten_pairs(image):
+        try:
+            pair_result = extract_from_handwritten_pairs(file_name, image, orientation_info, item_catalog)
+        except Exception:
+            pair_result = None
+        if pair_result is not None:
+            return pair_result
+    orientation_info["rotation_checks"] = orientation_info.get("rotation_checks", 1) + 1  # the style check above
     crops = split_top_bottom(image)
 
     image_height = image.size[1]
