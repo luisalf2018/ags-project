@@ -251,6 +251,14 @@ _T = {
         "🆕 {code} is not in the catalog. It will be saved as a new item when you commit (and remembered once you keep it twice).",
         "🆕 {code} no está en el catálogo. Se guardará como artículo nuevo al confirmar (y se recordará cuando lo conserve dos veces).",
     ),
+    "recheck_in_catalog": (
+        "✅ Checked: {code} is in the catalog - {desc}.",
+        "✅ Verificado: {code} está en el catálogo - {desc}.",
+    ),
+    "recheck_not_in_catalog": (
+        "ℹ️ {code} is not in the catalogs. Please make sure it matches the sheet.",
+        "ℹ️ {code} no está en los catálogos. Verifique que coincida con la hoja.",
+    ),
     "recheck_mismatch": (
         "⚠️ {code} is in the catalog as item {item} - {desc}, which doesn't match this row's description. Please double-check.",
         "⚠️ {code} está en el catálogo como artículo {item} - {desc}, que no coincide con la descripción de esta fila. Verifique.",
@@ -2314,6 +2322,7 @@ def extract_from_handwritten_pairs(file_name: str, image: Image.Image, orientati
             known = (item_catalog or {}).get("by_code", {}).get(normalize_catalog_text(row["item"]))
             item = {
                 "item_no": row["item"], "description": known["description"] if known else "", "handwritten_number": row["qty"],
+                "_no_printed_description": True,
                 "brand": (known or {}).get("brand", "") or "", "old_item": "", "confidence": "low" if qty_reasons else "high",
                 "source_image": f"{file_name} - {label}", "needs_review": bool(qty_reasons),
                 "review_reason": "; ".join(qty_reasons), "review_id": review_id,
@@ -2660,6 +2669,13 @@ def reresolve_reviewed_code(item: dict, edited: str) -> tuple[dict, str]:
     fixed = {k: v for k, v in item.items() if k not in _CATALOG_MARKERS and k != "UPC"}
     fixed["item_no"] = edited
     catalog, learned = cached_catalog_and_learned()
+    if item.get("_no_printed_description"):
+        # a handwritten pair list has no description to compare with: the only question is whether the code
+        # the person typed is in the catalogs, and if it is, its description is simply shown
+        known = catalog.get("by_code", {}).get(normalize_catalog_text(edited))
+        fixed["description"] = known["description"] if known else ""
+        fixed["brand"] = (known or {}).get("brand", "") or ""
+        return fixed, ""
     reason = resolve_against_catalog(fixed, catalog, learned)
     if not fixed.get("UPC"):
         fixed.pop("UPC", None)
@@ -2697,11 +2713,16 @@ def render_review_row(item: dict, review_id: str, crop_img, full_img=None) -> No
 
     cols = st.columns([1.6, 1, 1, 1])
     with cols[0]:
-        st.markdown(f"**{item.get('source_image', '')}**  \n{item.get('description', '')}")
+        shown_description = recheck[0].get("description", "") if recheck and item.get("_no_printed_description") else item.get("description", "")
+        st.markdown(f"**{item.get('source_image', '')}**  \n{shown_description}")
         st.caption(translate_reason(strip_catalog_reasons(item.get("review_reason", "")) if code_changed else item.get("review_reason", "")))
         if recheck:
             fixed, reason, entry = recheck
-            if not reason:
+            if not reason and item.get("_no_printed_description") and not entry:
+                st.info(t("recheck_not_in_catalog", code=edited_code))
+            elif not reason and item.get("_no_printed_description"):
+                st.success(t("recheck_in_catalog", code=edited_code, desc=entry.get("description", "")))
+            elif not reason:
                 st.success(t("recheck_ok", code=edited_code, item=fixed.get("item_no"), desc=entry.get("description", "")))
             elif fixed.get("_catalog_new_item"):
                 st.info(t("recheck_new", code=edited_code))
